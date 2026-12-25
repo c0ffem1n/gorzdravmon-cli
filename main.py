@@ -1,4 +1,12 @@
 import argparse
+import contextlib
+import fcntl
+import getpass
+import hashlib
+import os
+import ssl
+import subprocess
+import tempfile
 import datetime as dt
 import json
 import re
@@ -10,8 +18,20 @@ from pathlib import Path
 from playwright.sync_api import sync_playwright, Error
 
 URL = "https://gorzdrav.spb.ru/service-free-schedule"
-CONFIG = Path(__file__).with_name("config.json")
+LEGACY_CONFIG = Path(__file__).with_name("config.json")
 MSK = dt.timezone(dt.timedelta(hours=3))
+PRIVATE = Path.home() / ".config" / "gorzdravmon-cli"
+CONFIG = PRIVATE / "config.json"
+PATIENT = PRIVATE / "patient.json"
+BOOKING_STATE = PRIVATE / "booking-state.json"
+ROOT_CA = Path(__file__).with_name("russian_trusted_root_ca.pem")
+ROOT_FINGERPRINT = "d26d2d0231b7c39f92cc738512ba54103519e4405d68b5bd703e9788ca8ecf31"
+CONSENT = ("Я даю согласие на обработку своих персональных данных "
+           "(имя, отчество, фамилия, дата рождения, почта, телефон) "
+           "в соответствии с требованиями Федерального закона №152-ФЗ от 27.07.2006.")
+CANCEL_NOTICE = "Я проинформирован о необходимости отменить данную запись в случае невозможности явиться"
+SUCCESS = "Вы успешно записаны на прием к врачу"
+MONTHS = ("янв", "фев", "мар", "апр", "май", "июн", "июл", "авг", "сен", "окт", "ноя", "дек")
 
 
 def day(text):
@@ -25,13 +45,21 @@ def day(text):
 def windows(text):
     result = []
     for part in text.split(",") if text.strip() else []:
-        date, hours = part.split()
-        lo, hi = hours.split("-")
+        pieces = part.split()
+        if not 1 <= len(pieces) <= 2:
+            raise ValueError
+        date = pieces[0]
+        hours, _, preferred = (pieces[1] if len(pieces) > 1 else "-").partition("@")
+        lo, hi = hours.split("-") if "-" in hours else (hours, hours)
         lo = dt.time.fromisoformat(lo or "00:00")
         hi = dt.time.fromisoformat(hi or "23:59")
-        if lo > hi:
+        prefer = dt.time.fromisoformat(preferred) if preferred else None
+        if lo > hi or (prefer and not lo <= prefer <= hi):
             raise ValueError
-        result.append([day(date).isoformat(), lo.strftime("%H:%M"), hi.strftime("%H:%M")])
+        window = [day(date).isoformat(), lo.strftime("%H:%M"), hi.strftime("%H:%M")]
+        if prefer:
+            window.append(prefer.strftime("%H:%M"))
+        result.append(window)
     return result
 
 
@@ -141,7 +169,7 @@ def setup(p):
         raise RuntimeError("Не удалось сохранить адрес списка врачей")
     while True:
         try:
-            limits = windows(input("28.12 -17:00, 29.12 15:00- или Enter для всех: "))
+            limits = windows(input("Даты по приоритету: 28.12.2026 09:00-17:00@12:00, 29.12.2026 15:00-; Enter для всех (только мониторинг): "))
             return dict(path=[dn, cn, sn, name], doctor_id=doctor_id,
                         url=url, windows=limits)
         except (ValueError, OverflowError):
@@ -266,15 +294,13 @@ def schedule(p, doctor):
         raise RuntimeError(f"Расписание изменилось: прочитано {len(result)} из {expected}; повторите позже")
     now = dt.datetime.now(MSK)
     return {stamp: value for stamp, value in result.items() if stamp > now
-            and (not doctor["windows"] or any(
-                stamp.date().isoformat() == d and lo <= stamp.strftime("%H:%M") <= hi
-                for d, lo, hi in doctor["windows"]))}
+            and preference(stamp, doctor) is not None}
 
 
-def launch(pw, visible=False):
+def launch(pw, visible=False, env=None):
     executable = (shutil.which("chromium") or shutil.which("chromium-browser")
                   or shutil.which("google-chrome") or shutil.which("google-chrome-stable"))
-    return pw.chromium.launch(headless=not visible, executable_path=executable)
+    return pw.chromium.launch(headless=not visible, executable_path=executable, env=env)
 
 
 def page(context):
@@ -373,20 +399,404 @@ def monitor(pw, browser, cfg, once):
                     print("Не удалось открыть или проверить талон")
 
 
+
+def preference(stamp, doctor):
+    """Priority is window order; within a preferred range choose nearest time."""
+    if not doctor["windows"]:
+        return (0, 0)
+    for i, win in enumerate(doctor["windows"]):
+        d, lo, hi = win[:3]
+        clock = stamp.strftime("%H:%M")
+        if d == stamp.date().isoformat() and lo <= clock <= hi:
+            if len(win) == 4:
+                pref = dt.datetime.combine(stamp.date(), dt.time.fromisoformat(win[3]), MSK)
+                return (i, abs((stamp - pref).total_seconds()))
+            return (i, 0)
+    return None
+
+
+def private_dir():
+    PRIVATE.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if PRIVATE.is_symlink() or PRIVATE.stat().st_uid != os.getuid() or PRIVATE.stat().st_mode & 0o077:
+        raise RuntimeError("Каталог личных данных должен принадлежать вам и иметь права 700")
+
+
+def write_private(path, data):
+    private_dir()
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=PRIVATE, delete=False) as f:
+        os.chmod(f.name, 0o600)
+        json.dump(data, f, ensure_ascii=False)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(f.name, path)
+
+
+def load_private(path):
+    if path.is_symlink() or path.stat().st_uid != os.getuid() or path.stat().st_mode & 0o077:
+        raise RuntimeError("Локальный файл должен принадлежать вам и иметь права 600")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def load_config():
+    if CONFIG.parent == PRIVATE:
+        private_dir()
+        if not CONFIG.exists():
+            initial = json.loads(LEGACY_CONFIG.read_text()) if LEGACY_CONFIG.exists() else {"interval": 180, "doctors": []}
+            write_private(CONFIG, initial)
+        return load_private(CONFIG)
+    return json.loads(CONFIG.read_text())
+
+
+def save_config(cfg):
+    if CONFIG.parent == PRIVATE:
+        write_private(CONFIG, cfg)
+    else:
+        CONFIG.write_text(json.dumps(cfg, ensure_ascii=False, indent=2))
+
+
+def setup_patient():
+    private_dir()
+    print("Данные передаются только официальному сайту gorzdrav.spb.ru при автоматической записи.")
+    print("Вводите свои данные или данные пациента, давшего согласие. Файл остаётся в ~/.config/gorzdravmon-cli.")
+    fields = {k: getpass.getpass(label + ": ").strip() for k, label in [
+        ("lastName", "Фамилия"), ("firstName", "Имя"), ("middleName", "Отчество (если есть)"),
+        ("birthdate", "Дата рождения ДД.ММ.ГГГГ"), ("email", "Почта для талона"),
+        ("phone", "Телефон")
+    ]}
+    if not fields["lastName"] or not fields["firstName"]:
+        raise RuntimeError("Укажите имя и фамилию")
+    birthday = dt.datetime.strptime(fields["birthdate"], "%d.%m.%Y").date()
+    if birthday >= dt.datetime.now(MSK).date():
+        raise RuntimeError("Проверьте дату рождения")
+    fields["birthdate"] = birthday.strftime("%d.%m.%Y")
+    if fields["email"] and not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", fields["email"]):
+        raise RuntimeError("Проверьте email")
+    if fields["phone"] and not 10 <= len(re.sub(r"\D", "", fields["phone"])) <= 12:
+        raise RuntimeError("Проверьте телефон")
+    print(CONSENT)
+    print("Также вы обязуетесь отменить запись, если не сможете явиться.")
+    if input('Пациент согласен с этим и разрешает автоматическую запись? Введите "да": ').strip().lower() != "да":
+        raise RuntimeError("Согласие не получено; данные не сохранены")
+    write_private(PATIENT, dict(fields=fields, consent=CONSENT, cancellation_notice=CANCEL_NOTICE))
+    print("Данные сохранены локально с правами 600.")
+
+
+@contextlib.contextmanager
+def isolated_browser(pw, russian_ca, visible=False):
+    if not russian_ca:
+        b = launch(pw, visible)
+        try:
+            yield b
+        finally:
+            b.close()
+        return
+    if not shutil.which("certutil"):
+        raise RuntimeError("Для изолированной проверки TLS установите nss-tools")
+    der = ssl.PEM_cert_to_DER_cert(ROOT_CA.read_text())
+    if hashlib.sha256(der).hexdigest() != ROOT_FINGERPRINT:
+        raise RuntimeError("Контрольная сумма корневого сертификата не совпала")
+    with tempfile.TemporaryDirectory(prefix="gorzdrav-browser-") as directory:
+        home = Path(directory)
+        db = home / ".pki" / "nssdb"
+        db.mkdir(parents=True)
+        for args in [
+            ["certutil", "-N", "--empty-password", "-d", "sql:" + str(db)],
+            ["certutil", "-A", "-d", "sql:" + str(db), "-n", "Russian Trusted Root CA",
+             "-t", "C,,", "-i", str(ROOT_CA)]
+        ]:
+            subprocess.run(args, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        env = dict(os.environ, HOME=str(home), XDG_CONFIG_HOME=str(home / ".config"),
+                   XDG_DATA_HOME=str(home / ".local/share"))
+        b = launch(pw, visible, env=env)
+        try:
+            yield b
+        finally:
+            b.close()
+
+
+def find_selected_slot(p, doctor, stamp):
+    if preference(stamp, doctor) is None or stamp <= dt.datetime.now(MSK):
+        return None
+    card, expected = open_doctor(p, doctor)
+    if expected == 0:
+        return None
+    value = str(int(dt.datetime.combine(stamp.date(), dt.time(), dt.timezone.utc).timestamp() * 1000))
+    calendar = card.locator(CALENDAR + ":visible")
+    for _ in range(12):
+        if calendar.locator(f'td.datepicker-slot[data-date="{value}"]').count():
+            break
+        month = calendar.locator("th.datepicker-switch")
+        before = month.inner_text()
+        next_button = calendar.locator("th.next:visible")
+        if next_button.count() != 1 or "disabled" in (next_button.get_attribute("class") or ""):
+            return None
+        next_button.click()
+        deadline = time.monotonic() + 5
+        while month.inner_text() == before and time.monotonic() < deadline:
+            p.wait_for_timeout(200)
+        if month.inner_text() == before:
+            return None
+    else:
+        return None
+    slot_value = read_day(p, card, value).get(stamp)
+    if not slot_value:
+        return None
+    target = card.locator(SLOT + f'[data-visit-start="{slot_value}"]:visible')
+    if target.count() != 1 or stamp_from_slot(target.get_attribute("data-visit-start")) != stamp:
+        return None
+    return card, target
+
+
+def normalized(text):
+    return " ".join(text.split()).casefold().replace("ё", "е")
+
+
+def summary_matches(text, doctor, stamp, patient):
+    text = normalized(text)
+    date_options = [stamp.strftime("%d.%m.%Y"), stamp.strftime("%d.%m"),
+                    f"{stamp.day} {MONTHS[stamp.month-1]}"]
+    return (normalized(doctor["path"][-1]) in text
+            and stamp.strftime("%H:%M") in text
+            and any(d in text for d in date_options)
+            and all(normalized(patient[k]) in text for k in ("firstName", "lastName")))
+
+
+def complete_booking(p, doctor, stamp, profile, record):
+    """Use only the verified public website flow. No retry after final submission."""
+    selected = find_selected_slot(p, doctor, stamp)
+    if selected is None:
+        return False
+    card, target = selected
+    target.click(timeout=5000)
+    msg = card.locator(".service-doctor-info-panel__msg")
+    expected = f"Вы собираетесь записаться на {stamp.day} {MONTHS[stamp.month-1]} {stamp:%H:%M}"
+    if normalized(msg.inner_text()) != normalized(expected):
+        raise RuntimeError("Портал показал другое время; запись не отправлена")
+    guard(p)
+    card.locator(".service-doctor__sign-up").click(timeout=5000)
+    form = p.locator("#checkPatientForm:visible")
+    wait_visible(p, form)
+    fields = profile["fields"]
+    if profile.get("consent") != CONSENT or profile.get("cancellation_notice") != CANCEL_NOTICE:
+        raise RuntimeError("Согласие не сохранено; выполните --patient-setup")
+    label = form.locator("label.service-record-agreement")
+    if normalized(label.inner_text()) != normalized(CONSENT):
+        raise RuntimeError("Сайт изменил текст согласия; автоматическая запись остановлена")
+    expected_names = {"lastName", "firstName", "middleName", "birthdate", "email", "phone"}
+    required = {r.get_attribute("name") for r in form.locator("input[required]:visible").all()}
+    if required - expected_names:
+        raise RuntimeError("Появилось новое обязательное поле; автоматическая запись остановлена")
+    for key in expected_names:
+        guard(p)
+        field = form.locator(f'input[name="{key}"]:visible')
+        if field.count() != 1:
+            raise RuntimeError("Форма пациента изменилась")
+        value = fields[key]
+        field.fill(value)
+        actual = field.input_value()
+        if key in ("birthdate", "phone"):
+            # Phone input may format +7, parentheses and spaces.
+            if re.sub(r"\D", "", actual) != re.sub(r"\D", "", value):
+                raise RuntimeError("Сайт не принял формат даты рождения или телефона")
+        elif normalized(actual) != normalized(value):
+            raise RuntimeError("Сайт не принял значение поля")
+    label.click()
+    if not form.locator('input[name="agreement"]').is_checked():
+        raise RuntimeError("Не удалось отметить ранее данное согласие")
+    guard(p)
+    form.get_by_role("button", name="Далее", exact=True).click(timeout=8000)
+    # The next screen must explicitly show the chosen doctor, date, time,
+    # and patient, with the known cancellation notice and final button.
+    notice = p.get_by_text(re.compile("^" + re.escape(CANCEL_NOTICE), re.I)).filter(visible=True)
+    wait_visible(p, notice)
+    if notice.count() != 1:
+        raise RuntimeError("Подтверждение записи неоднозначно")
+    if not summary_matches(p.locator("body").inner_text(), doctor, stamp, fields):
+        raise RuntimeError("Не удалось подтвердить врача, дату, время и пациента; запись не отправлена")
+    label2 = notice.locator("xpath=ancestor-or-self::label[1]")
+    if label2.count() != 1 or label2.locator('input[type="checkbox"]').count() != 1:
+        raise RuntimeError("Не распознано уведомление об отмене записи")
+    label2.click()
+    if not label2.locator('input[type="checkbox"]').is_checked():
+        raise RuntimeError("Уведомление об отмене записи не отмечено")
+    button = p.get_by_role("button", name="Записаться", exact=True).filter(visible=True)
+    if button.count() != 1 or not button.is_enabled():
+        raise RuntimeError("Не найдена единственная кнопка окончательной записи")
+    guard(p)
+    # Persist before clicking: an interrupted response must never cause a duplicate.
+    record("pending")
+    button.click(timeout=8000)
+    p.get_by_text(re.compile(r"^Вы успешно записаны на при[её]м к врачу", re.I)).filter(visible=True).first.wait_for(
+        state="visible", timeout=20000)
+    record("complete")
+    return True
+
+
+def auto_target_remaining(doctor, now):
+    return any(dt.datetime.combine(dt.date.fromisoformat(win[0]), dt.time.fromisoformat(win[2]), MSK) > now
+               for win in doctor["windows"])
+
+
+def next_scan(now, start_time, end_time):
+    start = dt.datetime.combine(now.date(), start_time, MSK)
+    end = dt.datetime.combine(now.date(), end_time, MSK)
+    if now < start:
+        return start
+    if now >= end:
+        return start + dt.timedelta(days=1)
+    return now
+
+
+def auto_monitor(pw, monitor_context, booking_context, cfg, profile, interval, scan_window):
+    doctors = cfg["doctors"]
+    if not doctors or any(not doc["windows"] for doc in doctors):
+        raise RuntimeError("Автозапись требует конкретных дат и времени для каждого врача; настройте --add")
+    lo, hi = [dt.time.fromisoformat(t) for t in scan_window.split("-")]
+    if not lo < hi or interval < 15:
+        raise RuntimeError("Окно должно быть в пределах суток, интервал не менее 15 секунд")
+    private_dir()
+    with open(PRIVATE / "booking.lock", "a", encoding="utf-8") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError("Автозапись уже запущена")
+        if BOOKING_STATE.exists():
+            raise RuntimeError("Есть предыдущая или незавершённая запись. Проверьте её; для новой задачи используйте --new-booking")
+        delay = interval
+        while True:
+            now = dt.datetime.now(MSK)
+            if not any(auto_target_remaining(d, now) for d in doctors):
+                print("Все допустимые даты и время истекли; запись не сделана.")
+                return 1
+            due = next_scan(now, lo, hi)
+            if due > now:
+                if not any(auto_target_remaining(d, due) for d in doctors):
+                    print("До следующего окна все допустимые даты истекут.")
+                    return 1
+                print(f"Ожидание {due:%d.%m.%Y %H:%M} МСК", flush=True)
+                time.sleep((due - now).total_seconds())
+                continue
+            candidates = []
+            failed = False
+            for i, doctor in enumerate(doctors):
+                now = dt.datetime.now(MSK)
+                if next_scan(now, lo, hi) != now:
+                    break
+                if not auto_target_remaining(doctor, now):
+                    continue
+                p = page(monitor_context)
+                try:
+                    for stamp in schedule(p, doctor):
+                        pref = preference(stamp, doctor)
+                        if pref is not None:
+                            candidates.append((i, *pref, stamp))
+                except (Error, RuntimeError, ValueError) as exc:
+                    if "ERR_CERT" in str(exc):
+                        raise RuntimeError("Сертификат не проверен: для защищённой автозаписи используйте --russian-ca")
+                    failed = True
+                finally:
+                    p.close()
+            print(f"{dt.datetime.now(MSK):%H:%M:%S} МСК: найдено {len(candidates)}, ошибки: {int(failed)}", flush=True)
+            now = dt.datetime.now(MSK)
+            if candidates and not failed and next_scan(now, lo, hi) == now:
+                i, _, _, stamp = min(candidates)
+                doctor = doctors[i]
+                def record(status):
+                    write_private(BOOKING_STATE, {"status": status, "doctor": doctor["path"][-1],
+                                                  "time": stamp.isoformat()})
+                p = page(booking_context)
+                try:
+                    if complete_booking(p, doctor, stamp, profile, record):
+                        print(f"\aЗапись подтверждена: {doctor['path'][-1]}, {stamp:%d.%m.%Y %H:%M} МСК. Мониторинг завершён.")
+                        return 0
+                    print("Талон исчез; следующая проверка по расписанию.")
+                except (Error, RuntimeError, ValueError, SystemExit) as exc:
+                    if "ERR_CERT" in str(exc):
+                        print("Защищённая запись невозможна: используйте --russian-ca.")
+                    elif isinstance(exc, RuntimeError):
+                        print(str(exc))
+                    print("Автозапись остановлена. Проверьте результат на сайте; повторная отправка не выполняется.")
+                    return 2
+                finally:
+                    p.close()
+            delay = min(max(delay * 2, 60), 1800) if failed else interval
+            time.sleep(delay)
+
+
+def new_booking():
+    if not BOOKING_STATE.exists():
+        print("Нет предыдущего состояния.")
+        return
+    print("Убедитесь на Горздраве, что предыдущая запись оформлена или отменена.")
+    if input("Начать отдельную новую задачу записи? [да/нет] ").strip().lower() == "да":
+        private_dir()
+        with open(PRIVATE / "booking.lock", "a", encoding="utf-8") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise RuntimeError("Сначала остановите работающую автозапись")
+            BOOKING_STATE.rename(PRIVATE / ("booking-" + str(time.time_ns()) + ".json"))
+            print("Состояние предыдущей задачи сохранено в локальном архиве.")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--add", action="store_true")
     parser.add_argument("--once", action="store_true")
+    parser.add_argument("--edit-times", action="store_true", help="изменить допустимые даты и предпочтительное время")
+    parser.add_argument("--patient-setup", action="store_true", help="ввести данные пациента один раз")
+    parser.add_argument("--auto-book", action="store_true", help="оформить один подходящий талон автоматически")
+    parser.add_argument("--scan-window", default="08:00-09:00", help="окно мониторинга МСК")
+    parser.add_argument("--auto-interval", type=int, default=15, help="интервал автопроверки в секундах")
+    parser.add_argument("--russian-ca", action="store_true", help="доверять официальному корневому УЦ только в отдельном временном браузере")
+    parser.add_argument("--new-booking", action="store_true", help="начать отдельную задачу после проверки старой записи")
     parser.add_argument("--visible", action="store_true", help="показывать окно браузера")
     parser.add_argument("--insecure-monitor", action="store_true", help="не проверять TLS только при чтении публичных талонов (без персональных данных)")
     args = parser.parse_args()
+    if args.patient_setup:
+        setup_patient()
+        return 0
+    if args.new_booking:
+        new_booking()
+        return 0
+    if args.auto_book and (args.add or args.once or args.visible):
+        parser.error("--auto-book запускается самостоятельно, без --add, --once и --visible")
     if args.insecure_monitor and args.visible:
         parser.error("--insecure-monitor нельзя сочетать с --visible")
     if args.insecure_monitor:
         print("ВНИМАНИЕ: подлинность расписания не проверяется по TLS. Только чтение публичных данных; окно оформления всегда проверяет сертификат.", flush=True)
-    cfg = json.loads(CONFIG.read_text())
-    with sync_playwright() as pw:
-        browser = launch(pw, args.visible)
+    cfg = load_config()
+    if args.edit_times:
+        for i, d in enumerate(cfg["doctors"], 1):
+            print(i, " / ".join(d["path"]), d["windows"])
+        chosen = int(input("Номер врача: ")) - 1
+        if not 0 <= chosen < len(cfg["doctors"]):
+            raise RuntimeError("Нет такого врача")
+        limits = windows(input("Дата и диапазон@предпочтительное время (через запятую): "))
+        cfg["doctors"][chosen]["windows"] = limits
+        save_config(cfg)
+        return 0
+    if args.auto_book:
+        private_dir()
+        if not PATIENT.exists():
+            raise RuntimeError("Сначала выполните --patient-setup")
+        profile = load_private(PATIENT)
+        with sync_playwright() as pw, isolated_browser(pw, args.russian_ca) as browser:
+            booking_context = browser.new_context(locale="ru-RU", timezone_id="Europe/Moscow",
+                                                  ignore_https_errors=False)
+            # Do not transmit any patient information to another origin.
+            booking_context.route("**/*", lambda route: route.continue_()
+                                 if route.request.url.startswith("https://gorzdrav.spb.ru/")
+                                 else route.abort())
+            if args.insecure_monitor:
+                monitor_browser = launch(pw)
+                monitor_context = monitor_browser.new_context(locale="ru-RU", timezone_id="Europe/Moscow",
+                                                               ignore_https_errors=True)
+            else:
+                monitor_context = browser.new_context(locale="ru-RU", timezone_id="Europe/Moscow")
+            return auto_monitor(pw, monitor_context, booking_context, cfg, profile,
+                                args.auto_interval, args.scan_window)
+    with sync_playwright() as pw, isolated_browser(pw, args.russian_ca, args.visible) as browser:
         context = browser.new_context(locale="ru-RU", timezone_id="Europe/Moscow",
                                       ignore_https_errors=args.insecure_monitor)
         context.manual = args.visible
@@ -395,7 +805,7 @@ def main():
             doctor = setup(p)
             p.close()
             cfg["doctors"].append(doctor)
-            CONFIG.write_text(json.dumps(cfg, ensure_ascii=False, indent=2))
+            save_config(cfg)
             if args.add:
                 return 0
         return monitor(pw, context, cfg, args.once)
@@ -408,7 +818,7 @@ if __name__ == "__main__":
         sys.exit(0)
     except Error as exc:
         sys.exit("Ошибка сертификата. Проверьте доверие к сертификату сайта; для диагностики запустите --visible." if "ERR_CERT" in str(exc) else "Ошибка Chromium или сети")
-    except (ValueError, KeyError, TypeError, OSError):
+    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError):
         sys.exit("Проверьте config.json и права доступа")
     except RuntimeError as exc:
         sys.exit(str(exc))
