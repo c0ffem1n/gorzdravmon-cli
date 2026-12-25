@@ -81,11 +81,26 @@ def start(p, url=URL):
     guard(p)
 
 
+def dismiss_notice(p):
+    dialog = p.locator(".fancybox-is-open:visible")
+    if dialog.count() == 1 and "Доступен новый способ записи к врачу" in dialog.inner_text():
+        close = dialog.locator("#max-countdown-modal .js-modal-close:visible")
+        try:
+            close.wait_for(state="visible", timeout=15000)
+        except Error:
+            if not dialog.count():
+                return
+            raise RuntimeError("Информационное окно MAX не закрылось")
+        close.click(timeout=5000)
+        dialog.wait_for(state="hidden", timeout=5000)
+
+
 def wait_visible(p, locator):
     try:
         locator.first.wait_for(state="visible", timeout=15000)
     finally:
         guard(p)
+    dismiss_notice(p)
 
 
 def menu(p, selector, name_attr, prompt, subtitle_attr=None):
@@ -113,11 +128,12 @@ def setup(p):
     if by_district.count() and not p.locator(DISTRICTS + ":visible").count():
         by_district.click()
     district, dn = menu(p, DISTRICTS, "data-district-name", "Район")
-    district.click()
+    dismiss_notice(p)
+    district.click(timeout=8000)
     clinic, cn = menu(p, CLINICS, "data-lpu-name", "Медорганизация", "data-lpu-address")
-    clinic.locator(".service-mo-1__button").click()
+    clinic.locator(".service-mo-1__button").click(timeout=8000)
     spec, sn = menu(p, SPECIALITIES, "data-speciality-name", "Специальность")
-    spec.locator(".service-speciality__button").click()
+    spec.locator(".service-speciality__button").click(timeout=8000)
     doc, name = menu(p, DOCTORS, "data-doctor-name", "Врач")
     doctor_id = doc.get_attribute("data-doctor-id")
     url = p.url
@@ -362,11 +378,17 @@ def main():
     parser.add_argument("--add", action="store_true")
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--visible", action="store_true", help="показывать окно браузера")
+    parser.add_argument("--insecure-monitor", action="store_true", help="не проверять TLS только при чтении публичных талонов (без персональных данных)")
     args = parser.parse_args()
+    if args.insecure_monitor and args.visible:
+        parser.error("--insecure-monitor нельзя сочетать с --visible")
+    if args.insecure_monitor:
+        print("ВНИМАНИЕ: подлинность расписания не проверяется по TLS. Только чтение публичных данных; окно оформления всегда проверяет сертификат.", flush=True)
     cfg = json.loads(CONFIG.read_text())
     with sync_playwright() as pw:
         browser = launch(pw, args.visible)
-        context = browser.new_context(locale="ru-RU", timezone_id="Europe/Moscow")
+        context = browser.new_context(locale="ru-RU", timezone_id="Europe/Moscow",
+                                      ignore_https_errors=args.insecure_monitor)
         context.manual = args.visible
         if args.add or not cfg["doctors"]:
             p = page(context)
