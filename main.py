@@ -63,6 +63,131 @@ def windows(text):
     return result
 
 
+
+WEEKDAYS = ("пн", "вт", "ср", "чт", "пт", "сб", "вс")
+
+
+def format_date(date):
+    return f"{date:%d.%m.%Y} ({WEEKDAYS[date.weekday()]})"
+
+
+def parse_date_choice(text, today=None):
+    today = today or dt.datetime.now(MSK).date()
+    text = text.strip().lower()
+    if text == "сегодня":
+        return today
+    if text == "завтра":
+        return today + dt.timedelta(days=1)
+    if re.fullmatch(r"\d{1,2}", text):
+        d = int(text)
+        for offset in range(12):
+            month_index = today.year * 12 + today.month - 1 + offset
+            y, m = divmod(month_index, 12)
+            try:
+                candidate = dt.date(y, m + 1, d)
+            except ValueError:
+                continue
+            if candidate >= today:
+                return candidate
+        raise ValueError("Нет такого числа месяца")
+    if re.fullmatch(r"\d{1,2}\.\d{1,2}", text):
+        d, m = map(int, text.split("."))
+        for y in range(today.year, today.year + 5):
+            try:
+                candidate = dt.date(y, m, d)
+            except ValueError:
+                continue
+            if candidate >= today:
+                return candidate
+        raise ValueError("Некорректная дата")
+    if re.fullmatch(r"\d{1,2}\.\d{1,2}\.\d{4}", text):
+        d, m, y = map(int, text.split("."))
+        candidate = dt.date(y, m, d)
+    else:
+        candidate = dt.date.fromisoformat(text)
+    if candidate < today:
+        raise ValueError("Дата уже прошла")
+    return candidate
+
+
+def parse_clock(text, default=None):
+    text = text.strip().replace(".", ":")
+    if not text:
+        return default
+    if re.fullmatch(r"\d{1,2}", text):
+        return dt.time(int(text), 0)
+    match = re.fullmatch(r"(\d{1,2}):(\d{1,2})", text)
+    if not match:
+        raise ValueError("Неверное время")
+    return dt.time(int(match.group(1)), int(match.group(2)))
+
+
+def ask_clock(prompt, default=None, minimum=None, maximum=None):
+    while True:
+        try:
+            value = parse_clock(input(prompt), default)
+            if value is not None and ((minimum is not None and value < minimum)
+                                      or (maximum is not None and value > maximum)):
+                raise ValueError("Время вне диапазона")
+            return value
+        except ValueError:
+            print("Введите время от 00:00 до 23:59, например 9, 15:30 или 17.")
+
+
+def format_window(win):
+    date, lo, hi = win[:3]
+    text = f"{format_date(dt.date.fromisoformat(date))}, {lo}–{hi}"
+    if len(win) == 4:
+        text += f", желательно {win[3]}"
+    return text
+
+
+def select_windows(today=None):
+    today = today or dt.datetime.now(MSK).date()
+    print("\nБлижайшие даты (московское время):")
+    for start in range(0, 14, 7):
+        print(" | ".join(f"{d:%d.%m} {WEEKDAYS[d.weekday()]}"
+                        for d in (today + dt.timedelta(days=i) for i in range(start, start + 7))))
+    print("Вводите даты в порядке предпочтения.")
+    limits = []
+    while True:
+        prompt = "\nДата (например 28, 28.12 или завтра; Enter — "
+        prompt += "закончить): " if limits else "все даты, только мониторинг): "
+        raw = input(prompt).strip()
+        if not raw:
+            if limits:
+                print("\nВыбранные интервалы:")
+                for i, win in enumerate(limits, 1):
+                    print(f"{i}. {format_window(win)}")
+            else:
+                print("Все даты. Для автозаписи нужно выбрать хотя бы одну конкретную дату.")
+            return limits
+        try:
+            date = parse_date_choice(raw, today)
+        except ValueError:
+            # Also keep the original compact syntax for experienced users.
+            if " " in raw:
+                try:
+                    parsed = windows(raw)
+                    if parsed and all(dt.date.fromisoformat(w[0]) >= today for w in parsed):
+                        limits.extend(parsed)
+                        print("Добавлено:", "; ".join(format_window(w) for w in parsed))
+                        continue
+                except (ValueError, OverflowError):
+                    pass
+            print("Некорректная дата. Пример: 28, 28.12 или 28.12.2026.")
+            continue
+        print("Выбрано:", format_date(date))
+        lo = ask_clock("С какого времени? [Enter = 00:00]: ", dt.time(0, 0))
+        hi = ask_clock("До какого времени? [Enter = 23:59]: ", dt.time(23, 59), minimum=lo)
+        preferred = ask_clock("Желаемое время? [Enter = самое раннее]: ", minimum=lo, maximum=hi)
+        win = [date.isoformat(), lo.strftime("%H:%M"), hi.strftime("%H:%M")]
+        if preferred is not None:
+            win.append(preferred.strftime("%H:%M"))
+        limits.append(win)
+        print("Добавлено:", format_window(win))
+
+
 # Selectors verified against the portal's visible interface.
 DISTRICTS = "#districts .service-districts-list__item"
 CLINICS = "#serviceMoOutput .service-mo-1"
@@ -150,7 +275,7 @@ def menu(p, selector, name_attr, prompt, subtitle_attr=None):
             return choices[int(cmd)-1]
 
 
-def setup(p):
+def setup(p, ask_dates=True):
     start(p)
     by_district = p.locator("#byDistrictsBtn:visible")
     if by_district.count() and not p.locator(DISTRICTS + ":visible").count():
@@ -167,13 +292,8 @@ def setup(p):
     url = p.url
     if not url.startswith(URL + "#"):
         raise RuntimeError("Не удалось сохранить адрес списка врачей")
-    while True:
-        try:
-            limits = windows(input("Даты по приоритету: 28.12.2026 09:00-17:00@12:00, 29.12.2026 15:00-; Enter для всех (только мониторинг): "))
-            return dict(path=[dn, cn, sn, name], doctor_id=doctor_id,
-                        url=url, windows=limits)
-        except (ValueError, OverflowError):
-            print("Проверьте даты и время")
+    limits = select_windows() if ask_dates else []
+    return dict(path=[dn, cn, sn, name], doctor_id=doctor_id, url=url, windows=limits)
 
 
 def doctor_card(p, doctor):
@@ -768,11 +888,13 @@ def main():
     cfg = load_config()
     if args.edit_times:
         for i, d in enumerate(cfg["doctors"], 1):
-            print(i, " / ".join(d["path"]), d["windows"])
+            print(f"{i}. " + " / ".join(d["path"]))
+            for win in d["windows"]:
+                print("   " + format_window(win))
         chosen = int(input("Номер врача: ")) - 1
         if not 0 <= chosen < len(cfg["doctors"]):
             raise RuntimeError("Нет такого врача")
-        limits = windows(input("Дата и диапазон@предпочтительное время (через запятую): "))
+        limits = select_windows()
         cfg["doctors"][chosen]["windows"] = limits
         save_config(cfg)
         return 0
@@ -796,18 +918,26 @@ def main():
                 monitor_context = browser.new_context(locale="ru-RU", timezone_id="Europe/Moscow")
             return auto_monitor(pw, monitor_context, booking_context, cfg, profile,
                                 args.auto_interval, args.scan_window)
+    if args.add or not cfg["doctors"]:
+        with sync_playwright() as pw, isolated_browser(pw, args.russian_ca, args.visible) as browser:
+            context = browser.new_context(locale="ru-RU", timezone_id="Europe/Moscow",
+                                          ignore_https_errors=args.insecure_monitor)
+            context.manual = args.visible
+            p = page(context)
+            try:
+                doctor = setup(p, ask_dates=False)
+            finally:
+                p.close()
+        # Browser is closed while waiting for terminal date input.
+        doctor["windows"] = select_windows()
+        cfg["doctors"].append(doctor)
+        save_config(cfg)
+        if args.add:
+            return 0
     with sync_playwright() as pw, isolated_browser(pw, args.russian_ca, args.visible) as browser:
         context = browser.new_context(locale="ru-RU", timezone_id="Europe/Moscow",
                                       ignore_https_errors=args.insecure_monitor)
         context.manual = args.visible
-        if args.add or not cfg["doctors"]:
-            p = page(context)
-            doctor = setup(p)
-            p.close()
-            cfg["doctors"].append(doctor)
-            save_config(cfg)
-            if args.add:
-                return 0
         return monitor(pw, context, cfg, args.once)
 
 
@@ -815,6 +945,7 @@ if __name__ == "__main__":
     try:
         sys.exit(main())
     except (KeyboardInterrupt, EOFError):
+        print("\nОстановлено.")
         sys.exit(0)
     except Error as exc:
         sys.exit("Ошибка сертификата. Проверьте доверие к сертификату сайта; для диагностики запустите --visible." if "ERR_CERT" in str(exc) else "Ошибка Chromium или сети")
