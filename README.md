@@ -1,8 +1,67 @@
-# Горздрав СПб для Fedora
+# Горздрав СПб — Linux и Windows
 
 Терминальный монитор свободных талонов на [Горздраве](https://gorzdrav.spb.ru/service-free-schedule) с режимом автоматического оформления **одного** подходящего талона. Работает через видимый интерфейс портала, не использует скрытые API.
 
-## Установка
+## Windows 11 (отдельная версия)
+
+Код Windows находится в папке `windows/`. Linux-версия (`main.py` в корне) не изменена. Установите [Python 3.12 или 3.13](https://www.python.org/downloads/windows/) и откройте PowerShell **обычным пользователем**, не от имени администратора, в распакованной папке проекта. Если скачиваете с GitHub, выберите Code → Download ZIP и распакуйте архив целиком.
+
+```powershell
+py -3.12 -m venv .venv-win
+.\.venv-win\Scripts\python.exe -m pip install -r windows\requirements.txt
+.\.venv-win\Scripts\python.exe -m playwright install chromium
+.\.venv-win\Scripts\python.exe windows\main.py --auto-book
+```
+
+Если установлен Python 3.13, замените `-3.12` на `-3.13`. Активировать виртуальное окружение и менять политику исполнения PowerShell не требуется. При первом запуске выберите врача, даты, введите и проверьте данные пациента; после согласия программа перейдёт к ожиданию 08:00–09:00 МСК. Следующие запуски используют сохранённые настройки. Компьютер должен оставаться включённым и не переходить в сон.
+
+Дополнительные команды (используйте тот же интерпретатор):
+
+```powershell
+.\.venv-win\Scripts\python.exe windows\main.py --add
+.\.venv-win\Scripts\python.exe windows\main.py --edit-times
+.\.venv-win\Scripts\python.exe windows\main.py --patient-setup --auto-book
+.\.venv-win\Scripts\python.exe windows\main.py --once
+.\.venv-win\Scripts\python.exe windows\main.py --new-booking
+```
+
+`Ctrl+C` останавливает программу. Для обычного мониторинга без записи уберите `--auto-book`; номера талонов открываются вручную, `q` завершает ожидание.
+
+Настройки, состояние записи и данные пациента хранятся отдельно в `%LOCALAPPDATA%\gorzdravmon-cli` в файлах `*.dat`, зашифрованных Windows DPAPI для текущей учётной записи, а каталог ограничен её ACL. Не копируйте эти файлы на другой ПК и не выкладывайте их на GitHub. Журнал без полей пациента:
+
+```powershell
+Get-Content "$env:LOCALAPPDATA\gorzdravmon-cli\monitor.log" -Tail 30 -Wait
+```
+
+**Если сайт сообщает ошибку сертификата.** Windows-версия не меняет доверенные сертификаты. Сначала проверьте сайт в обычном браузере. Если требуется официальный российский корневой УЦ, используйте официальные инструкции Минцифры/Госуслуг: [корневой сертификат](https://gu-st.ru/content/Other/doc/russian_trusted_root_ca.cer). Сверьте SHA-256 DER (ожидаемое значение для комплектного сертификата: `d26d2d0231b7c39f92cc738512ba54103519e4405d68b5bd703e9788ca8ecf31`):
+
+```powershell
+.\.venv-win\Scripts\python.exe -c "import ssl,hashlib,pathlib; print(hashlib.sha256(ssl.PEM_cert_to_DER_cert(pathlib.Path('russian_trusted_root_ca.pem').read_text(encoding='ascii'))).hexdigest())"
+```
+
+Если вы самостоятельно решили установить этот официальный УЦ в хранилище текущего пользователя Windows, помните, что доверие будет действовать и для других приложений, использующих это хранилище. После сверки отпечатка импорт возможен вручную, если вы действительно хотите доверять этому УЦ:
+
+```powershell
+certutil -user -addstore Root russian_trusted_root_ca.pem
+```
+
+После настройки можно проверить наличие УЦ командой:
+
+```powershell
+.\.venv-win\Scripts\python.exe windows\main.py --auto-book --russian-ca
+```
+
+Не отключайте проверку TLS для записи. При невалидном сертификате или невозможности подтвердить сайт программа не отправляет личные данные.
+
+### Проверки Windows
+
+```powershell
+.\.venv-win\Scripts\python.exe windows\test_windows.py
+```
+
+Проверки используют только синтетические данные и перехватывают запросы браузера на тестовых HTML-страницах; реальные талоны не бронируются. Автоматический тест Windows запускается через GitHub Actions.
+
+## Установка на Linux (Fedora)
 
 ```bash
 sudo dnf install python3 python3-pip chromium nss-tools
