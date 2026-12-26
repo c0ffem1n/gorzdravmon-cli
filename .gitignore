@@ -1,0 +1,9 @@
+.venv/
+.venv-win/
+__pycache__/
+*.py[cod]
+*.dat
+*.log
+patient.json
+booking-state.json
+booking.lock
