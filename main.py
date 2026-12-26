@@ -1,8 +1,9 @@
 import argparse
 import contextlib
 import fcntl
-import getpass
 import hashlib
+import logging
+from logging.handlers import RotatingFileHandler
 import os
 import ssl
 import subprocess
@@ -24,6 +25,10 @@ PRIVATE = Path.home() / ".config" / "gorzdravmon-cli"
 CONFIG = PRIVATE / "config.json"
 PATIENT = PRIVATE / "patient.json"
 BOOKING_STATE = PRIVATE / "booking-state.json"
+LOGFILE = PRIVATE / "monitor.log"
+LOG = logging.getLogger("gorzdravmon")
+LOG.addHandler(logging.NullHandler())
+LOG.propagate = False
 ROOT_CA = Path(__file__).with_name("russian_trusted_root_ca.pem")
 ROOT_FINGERPRINT = "d26d2d0231b7c39f92cc738512ba54103519e4405d68b5bd703e9788ca8ecf31"
 CONSENT = ("Я даю согласие на обработку своих персональных данных "
@@ -202,12 +207,14 @@ def guard(p):
     if not p.url.startswith("https://gorzdrav.spb.ru/"):
         raise RuntimeError("Переход с портала")
     if any(s in (401, 403, 429) for s in p.failures):
+        LOG.warning("Остановка: HTTP 401/403/429")
         raise SystemExit("Ограничение доступа. Проверка остановлена.")
     if any(s >= 500 for s in p.failures):
         raise RuntimeError(f"HTTP {next(s for s in p.failures if s >= 500)}")
     if p.locator('iframe[src*="captcha" i]:visible').count() or re.search(
         r'капч|captcha|вы не робот|доступ ограничен|слишком много запросов',
         p.locator("body").inner_text(), re.I):
+        LOG.warning("Остановка: ограничение доступа или CAPTCHA")
         raise SystemExit("Ограничение доступа или CAPTCHA. Проверка остановлена.")
 
 
@@ -221,6 +228,7 @@ def start(p, url=URL):
                 p.failures.append(r.status)
         p.on("response", response)
     p.failures.clear()
+    LOG.info("Загрузка страницы портала")
     try:
         p.goto(url, wait_until="domcontentloaded", timeout=30000)
     except Error as exc:
@@ -272,7 +280,9 @@ def menu(p, selector, name_attr, prompt, subtitle_attr=None):
         if cmd.lower() == "q":
             raise SystemExit(0)
         if cmd.isdecimal() and 1 <= int(cmd) <= len(choices):
-            return choices[int(cmd)-1]
+            chosen = choices[int(cmd)-1]
+            LOG.info("Выбор %s: %s", prompt, chosen[1])
+            return chosen
 
 
 def setup(p, ask_dates=True):
@@ -381,8 +391,10 @@ def open_doctor(p, doctor):
 
 
 def schedule(p, doctor):
+    LOG.info("Проверка расписания: %s", doctor["path"][-1])
     card, expected = open_doctor(p, doctor)
     if expected == 0:
+        LOG.info("Врач %s: свободных талонов нет", doctor["path"][-1])
         return {}
     result = {}
     visited = set()
@@ -413,8 +425,10 @@ def schedule(p, doctor):
     if expected is None or len(result) != expected:
         raise RuntimeError(f"Расписание изменилось: прочитано {len(result)} из {expected}; повторите позже")
     now = dt.datetime.now(MSK)
-    return {stamp: value for stamp, value in result.items() if stamp > now
-            and preference(stamp, doctor) is not None}
+    filtered = {stamp: value for stamp, value in result.items() if stamp > now
+                and preference(stamp, doctor) is not None}
+    LOG.info("Врач %s: всего %d, подходит %d", doctor["path"][-1], len(result), len(filtered))
+    return filtered
 
 
 def launch(pw, visible=False, env=None):
@@ -492,6 +506,7 @@ def monitor(pw, browser, cfg, once):
                 if "ERR_CERT" in str(exc):
                     raise SystemExit("Ошибка сертификата. Проверьте доверие к сертификату сайта; для диагностики запустите --visible.")
                 failed.add(i)
+                LOG.warning("Ошибка врача %s: %s", doctor["path"][-1], safe_error(exc))
                 print(doctor["path"][-1], exc if isinstance(exc, RuntimeError) else "Ошибка загрузки или формата")
             finally:
                 p.close()
@@ -499,6 +514,7 @@ def monitor(pw, browser, cfg, once):
             print("\a", end="")
         old = found | {pair for pair in old if pair[1] in failed}
         items = sorted(found)
+        LOG.info("Проверка завершена: подходит %d, ошибок %d", len(items), len(failed))
         print(dt.datetime.now(MSK).strftime("%H:%M:%S"), "Подходит:", len(items), "Ошибок:", len(failed))
         for n, (stamp, i) in enumerate(items, 1):
             print(n, doctors[i]["path"][-1], stamp.strftime("%d.%m.%Y %H:%M"))
@@ -541,6 +557,36 @@ def private_dir():
         raise RuntimeError("Каталог личных данных должен принадлежать вам и иметь права 700")
 
 
+
+class PrivateLogHandler(RotatingFileHandler):
+    def _open(self):
+        fd = os.open(self.baseFilename, os.O_APPEND | os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        os.fchmod(fd, 0o600)
+        return os.fdopen(fd, "a", encoding="utf-8")
+
+
+class MoscowLogFormatter(logging.Formatter):
+    def formatTime(self, record, datefmt=None):
+        return dt.datetime.fromtimestamp(record.created, MSK).strftime("%Y-%m-%d %H:%M:%S МСК")
+
+
+def configure_logging():
+    private_dir()
+    handler = PrivateLogHandler(LOGFILE, maxBytes=1024 * 1024, backupCount=2, encoding="utf-8")
+    handler.setFormatter(MoscowLogFormatter("%(asctime)s | %(levelname)s | %(message)s"))
+    for old in LOG.handlers[:]:
+        LOG.removeHandler(old)
+        old.close()
+    LOG.addHandler(handler)
+    LOG.setLevel(logging.INFO)
+
+
+def safe_error(exc):
+    # No raw Playwright exception text or form values in persistent logs.
+    code = re.search(r"\b(?:HTTP [45]\d\d|ERR_[A-Z_]+)\b", str(exc))
+    return type(exc).__name__ + (": " + code.group(0) if code else "")
+
+
 def write_private(path, data):
     private_dir()
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=PRIVATE, delete=False) as f:
@@ -574,30 +620,72 @@ def save_config(cfg):
         CONFIG.write_text(json.dumps(cfg, ensure_ascii=False, indent=2))
 
 
+PATIENT_FIELDS = (
+    ("lastName", "Фамилия"),
+    ("firstName", "Имя"),
+    ("middleName", "Отчество (если есть)"),
+    ("birthdate", "Дата рождения (ДД.ММ.ГГГГ)"),
+    ("email", "Почта для талона (необязательно)"),
+    ("phone", "Телефон (необязательно)"),
+)
+
+
+def validate_patient_field(key, value):
+    value = value.strip()
+    if key in ("lastName", "firstName") and not value:
+        raise ValueError("Это поле обязательно.")
+    if key == "birthdate":
+        try:
+            birthday = dt.datetime.strptime(value, "%d.%m.%Y").date()
+        except ValueError:
+            raise ValueError("Введите дату в формате ДД.ММ.ГГГГ, например 01.02.1990.")
+        if birthday >= dt.datetime.now(MSK).date():
+            raise ValueError("Дата рождения должна быть в прошлом.")
+        return birthday.strftime("%d.%m.%Y")
+    if key == "email" and value and not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", value):
+        raise ValueError("Проверьте адрес электронной почты.")
+    if key == "phone" and value:
+        if not re.fullmatch(r"[+\d\s()-]+", value) or not 10 <= len(re.sub(r"\D", "", value)) <= 12:
+            raise ValueError("Введите телефон, например +7 900 000-00-00.")
+    return value
+
+
+def input_patient_field(key, label):
+    while True:
+        try:
+            return validate_patient_field(key, input(label + ": "))
+        except ValueError as exc:
+            print(exc)
+
+
 def setup_patient():
     private_dir()
     print("Данные передаются только официальному сайту gorzdrav.spb.ru при автоматической записи.")
     print("Вводите свои данные или данные пациента, давшего согласие. Файл остаётся в ~/.config/gorzdravmon-cli.")
-    fields = {k: getpass.getpass(label + ": ").strip() for k, label in [
-        ("lastName", "Фамилия"), ("firstName", "Имя"), ("middleName", "Отчество (если есть)"),
-        ("birthdate", "Дата рождения ДД.ММ.ГГГГ"), ("email", "Почта для талона"),
-        ("phone", "Телефон")
-    ]}
-    if not fields["lastName"] or not fields["firstName"]:
-        raise RuntimeError("Укажите имя и фамилию")
-    birthday = dt.datetime.strptime(fields["birthdate"], "%d.%m.%Y").date()
-    if birthday >= dt.datetime.now(MSK).date():
-        raise RuntimeError("Проверьте дату рождения")
-    fields["birthdate"] = birthday.strftime("%d.%m.%Y")
-    if fields["email"] and not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", fields["email"]):
-        raise RuntimeError("Проверьте email")
-    if fields["phone"] and not 10 <= len(re.sub(r"\D", "", fields["phone"])) <= 12:
-        raise RuntimeError("Проверьте телефон")
-    print(CONSENT)
+    print("Ввод виден в терминале; убедитесь, что никто не смотрит на экран.")
+    fields = {key: input_patient_field(key, label) for key, label in PATIENT_FIELDS}
+    while True:
+        print("\nПроверьте данные пациента перед сохранением:")
+        for i, (key, label) in enumerate(PATIENT_FIELDS, 1):
+            print(f"{i}. {label}: {fields[key] or 'не указано'}")
+        choice = input("Номер поля для исправления, Enter — продолжить, q — отменить: ").strip().lower()
+        if choice == "q":
+            print("Отменено. Ранее сохранённые данные не изменились.")
+            return
+        if not choice:
+            break
+        if choice.isdecimal() and 1 <= int(choice) <= len(PATIENT_FIELDS):
+            key, label = PATIENT_FIELDS[int(choice)-1]
+            fields[key] = input_patient_field(key, label)
+        else:
+            print("Введите номер от 1 до 6, Enter или q.")
+    print("\n" + CONSENT)
     print("Также вы обязуетесь отменить запись, если не сможете явиться.")
     if input('Пациент согласен с этим и разрешает автоматическую запись? Введите "да": ').strip().lower() != "да":
-        raise RuntimeError("Согласие не получено; данные не сохранены")
+        print("Согласие не получено; ранее сохранённые данные не изменились.")
+        return
     write_private(PATIENT, dict(fields=fields, consent=CONSENT, cancellation_notice=CANCEL_NOTICE))
+    LOG.info("Профиль пациента сохранён локально (без содержимого полей)")
     print("Данные сохранены локально с правами 600.")
 
 
@@ -683,6 +771,7 @@ def summary_matches(text, doctor, stamp, patient):
 
 def complete_booking(p, doctor, stamp, profile, record):
     """Use only the verified public website flow. No retry after final submission."""
+    LOG.info("Повторная проверка кандидата: %s, %s", doctor["path"][-1], stamp.strftime("%d.%m.%Y %H:%M"))
     selected = find_selected_slot(p, doctor, stamp)
     if selected is None:
         return False
@@ -696,6 +785,7 @@ def complete_booking(p, doctor, stamp, profile, record):
     card.locator(".service-doctor__sign-up").click(timeout=5000)
     form = p.locator("#checkPatientForm:visible")
     wait_visible(p, form)
+    LOG.info("Получена форма пациента, начинаю проверку полей")
     fields = profile["fields"]
     if profile.get("consent") != CONSENT or profile.get("cancellation_notice") != CANCEL_NOTICE:
         raise RuntimeError("Согласие не сохранено; выполните --patient-setup")
@@ -745,10 +835,12 @@ def complete_booking(p, doctor, stamp, profile, record):
     guard(p)
     # Persist before clicking: an interrupted response must never cause a duplicate.
     record("pending")
+    LOG.info("Форма и сводка проверены, отправляю одну запись")
     button.click(timeout=8000)
     p.get_by_text(re.compile(r"^Вы успешно записаны на при[её]м к врачу", re.I)).filter(visible=True).first.wait_for(
         state="visible", timeout=20000)
     record("complete")
+    LOG.info("Портал подтвердил запись")
     return True
 
 
@@ -782,6 +874,7 @@ def auto_monitor(pw, monitor_context, booking_context, cfg, profile, interval, s
             raise RuntimeError("Автозапись уже запущена")
         if BOOKING_STATE.exists():
             raise RuntimeError("Есть предыдущая или незавершённая запись. Проверьте её; для новой задачи используйте --new-booking")
+        LOG.info("Автомониторинг: %s, пауза %d с, врачей %d", scan_window, interval, len(doctors))
         delay = interval
         while True:
             now = dt.datetime.now(MSK)
@@ -793,6 +886,7 @@ def auto_monitor(pw, monitor_context, booking_context, cfg, profile, interval, s
                 if not any(auto_target_remaining(d, due) for d in doctors):
                     print("До следующего окна все допустимые даты истекут.")
                     return 1
+                LOG.info("Ожидание окна до %s", due.strftime("%d.%m.%Y %H:%M"))
                 print(f"Ожидание {due:%d.%m.%Y %H:%M} МСК", flush=True)
                 time.sleep((due - now).total_seconds())
                 continue
@@ -814,8 +908,10 @@ def auto_monitor(pw, monitor_context, booking_context, cfg, profile, interval, s
                     if "ERR_CERT" in str(exc):
                         raise RuntimeError("Сертификат не проверен: для защищённой автозаписи используйте --russian-ca")
                     failed = True
+                    LOG.warning("Ошибка проверки врача %s: %s", doctor["path"][-1], safe_error(exc))
                 finally:
                     p.close()
+            LOG.info("Цикл завершён: найдено %d, ошибки %d", len(candidates), int(failed))
             print(f"{dt.datetime.now(MSK):%H:%M:%S} МСК: найдено {len(candidates)}, ошибки: {int(failed)}", flush=True)
             now = dt.datetime.now(MSK)
             if candidates and not failed and next_scan(now, lo, hi) == now:
@@ -829,8 +925,10 @@ def auto_monitor(pw, monitor_context, booking_context, cfg, profile, interval, s
                     if complete_booking(p, doctor, stamp, profile, record):
                         print(f"\aЗапись подтверждена: {doctor['path'][-1]}, {stamp:%d.%m.%Y %H:%M} МСК. Мониторинг завершён.")
                         return 0
+                    LOG.info("Талон исчез до отправки")
                     print("Талон исчез; следующая проверка по расписанию.")
                 except (Error, RuntimeError, ValueError, SystemExit) as exc:
+                    LOG.error("Автозапись остановлена: %s; повторной отправки не будет", safe_error(exc))
                     if "ERR_CERT" in str(exc):
                         print("Защищённая запись невозможна: используйте --russian-ca.")
                     elif isinstance(exc, RuntimeError):
@@ -856,6 +954,7 @@ def new_booking():
             except BlockingIOError:
                 raise RuntimeError("Сначала остановите работающую автозапись")
             BOOKING_STATE.rename(PRIVATE / ("booking-" + str(time.time_ns()) + ".json"))
+            LOG.info("Начата отдельная задача записи; предыдущее состояние архивировано")
             print("Состояние предыдущей задачи сохранено в локальном архиве.")
 
 
@@ -873,6 +972,8 @@ def main():
     parser.add_argument("--visible", action="store_true", help="показывать окно браузера")
     parser.add_argument("--insecure-monitor", action="store_true", help="не проверять TLS только при чтении публичных талонов (без персональных данных)")
     args = parser.parse_args()
+    configure_logging()
+    LOG.info("Запуск программы: %s", "автозапись" if args.auto_book else "настройка/мониторинг")
     if args.patient_setup:
         setup_patient()
         return 0
@@ -945,11 +1046,15 @@ if __name__ == "__main__":
     try:
         sys.exit(main())
     except (KeyboardInterrupt, EOFError):
+        LOG.info("Остановлено пользователем")
         print("\nОстановлено.")
         sys.exit(0)
     except Error as exc:
+        LOG.error("Ошибка браузера: %s", safe_error(exc))
         sys.exit("Ошибка сертификата. Проверьте доверие к сертификату сайта; для диагностики запустите --visible." if "ERR_CERT" in str(exc) else "Ошибка Chromium или сети")
-    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError):
+    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as exc:
+        LOG.error("Ошибка конфигурации: %s", safe_error(exc))
         sys.exit("Проверьте config.json и права доступа")
     except RuntimeError as exc:
+        LOG.error("Остановка: %s", safe_error(exc))
         sys.exit(str(exc))
