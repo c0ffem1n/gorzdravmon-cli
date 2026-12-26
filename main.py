@@ -671,7 +671,7 @@ def setup_patient():
         choice = input("Номер поля для исправления, Enter — продолжить, q — отменить: ").strip().lower()
         if choice == "q":
             print("Отменено. Ранее сохранённые данные не изменились.")
-            return
+            return False
         if not choice:
             break
         if choice.isdecimal() and 1 <= int(choice) <= len(PATIENT_FIELDS):
@@ -683,10 +683,11 @@ def setup_patient():
     print("Также вы обязуетесь отменить запись, если не сможете явиться.")
     if input('Пациент согласен с этим и разрешает автоматическую запись? Введите "да": ').strip().lower() != "да":
         print("Согласие не получено; ранее сохранённые данные не изменились.")
-        return
+        return False
     write_private(PATIENT, dict(fields=fields, consent=CONSENT, cancellation_notice=CANCEL_NOTICE))
     LOG.info("Профиль пациента сохранён локально (без содержимого полей)")
     print("Данные сохранены локально с правами 600.")
+    return True
 
 
 @contextlib.contextmanager
@@ -974,9 +975,8 @@ def main():
     args = parser.parse_args()
     configure_logging()
     LOG.info("Запуск программы: %s", "автозапись" if args.auto_book else "настройка/мониторинг")
-    if args.patient_setup:
-        setup_patient()
-        return 0
+    if args.patient_setup and not args.auto_book:
+        return 0 if setup_patient() else 1
     if args.new_booking:
         new_booking()
         return 0
@@ -999,26 +999,6 @@ def main():
         cfg["doctors"][chosen]["windows"] = limits
         save_config(cfg)
         return 0
-    if args.auto_book:
-        private_dir()
-        if not PATIENT.exists():
-            raise RuntimeError("Сначала выполните --patient-setup")
-        profile = load_private(PATIENT)
-        with sync_playwright() as pw, isolated_browser(pw, args.russian_ca) as browser:
-            booking_context = browser.new_context(locale="ru-RU", timezone_id="Europe/Moscow",
-                                                  ignore_https_errors=False)
-            # Do not transmit any patient information to another origin.
-            booking_context.route("**/*", lambda route: route.continue_()
-                                 if route.request.url.startswith("https://gorzdrav.spb.ru/")
-                                 else route.abort())
-            if args.insecure_monitor:
-                monitor_browser = launch(pw)
-                monitor_context = monitor_browser.new_context(locale="ru-RU", timezone_id="Europe/Moscow",
-                                                               ignore_https_errors=True)
-            else:
-                monitor_context = browser.new_context(locale="ru-RU", timezone_id="Europe/Moscow")
-            return auto_monitor(pw, monitor_context, booking_context, cfg, profile,
-                                args.auto_interval, args.scan_window)
     if args.add or not cfg["doctors"]:
         with sync_playwright() as pw, isolated_browser(pw, args.russian_ca, args.visible) as browser:
             context = browser.new_context(locale="ru-RU", timezone_id="Europe/Moscow",
@@ -1035,6 +1015,33 @@ def main():
         save_config(cfg)
         if args.add:
             return 0
+    if args.auto_book:
+        private_dir()
+        if not cfg["doctors"] or any(not doc["windows"] for doc in cfg["doctors"]):
+            raise RuntimeError("Автозапись требует конкретных дат и времени для каждого врача; настройте --edit-times")
+        if BOOKING_STATE.exists():
+            raise RuntimeError("Есть предыдущая или незавершённая запись. Проверьте её; для новой задачи используйте --new-booking")
+        if args.patient_setup or not PATIENT.exists():
+            if not setup_patient():
+                print("Автозапись не запущена.")
+                return 1
+        print("Запускаю автозапись по сохранённым настройкам.", flush=True)
+        profile = load_private(PATIENT)
+        with sync_playwright() as pw, isolated_browser(pw, args.russian_ca) as browser:
+            booking_context = browser.new_context(locale="ru-RU", timezone_id="Europe/Moscow",
+                                                  ignore_https_errors=False)
+            # Do not transmit any patient information to another origin.
+            booking_context.route("**/*", lambda route: route.continue_()
+                                 if route.request.url.startswith("https://gorzdrav.spb.ru/")
+                                 else route.abort())
+            if args.insecure_monitor:
+                monitor_browser = launch(pw)
+                monitor_context = monitor_browser.new_context(locale="ru-RU", timezone_id="Europe/Moscow",
+                                                               ignore_https_errors=True)
+            else:
+                monitor_context = browser.new_context(locale="ru-RU", timezone_id="Europe/Moscow")
+            return auto_monitor(pw, monitor_context, booking_context, cfg, profile,
+                                args.auto_interval, args.scan_window)
     with sync_playwright() as pw, isolated_browser(pw, args.russian_ca, args.visible) as browser:
         context = browser.new_context(locale="ru-RU", timezone_id="Europe/Moscow",
                                       ignore_https_errors=args.insecure_monitor)
