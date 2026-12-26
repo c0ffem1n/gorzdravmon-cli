@@ -19,7 +19,7 @@ with TemporaryDirectory() as temp:
     with patch("builtins.input",side_effect=["Другой","Тест","","01.01.1990","","","q"]),contextlib.redirect_stdout(io.StringIO()):
         assert m.setup_patient() is False
     assert m.PATIENT.read_bytes()==before
-    log=m.LOGFILE.read_text()
+    log=m.LOGFILE.read_text(encoding="utf-8")
     assert "Профиль пациента сохранён" in log
     assert "Тестов" not in log and "79990000000" not in log and "test@example.invalid" not in log
     m.win.check_private(m.LOGFILE)
