@@ -1,0 +1,24 @@
+name: Windows checks
+on:
+  push:
+    paths:
+      - 'windows/**'
+      - '.github/workflows/windows.yml'
+      - 'test_schedule.py'
+      - 'test_autobook.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r windows/requirements.txt
+      - run: python -m playwright install chromium
+      - run: python -m py_compile windows/main.py windows/platform_win.py windows/test_windows.py windows/test_patient.py
+      - run: python windows/test_windows.py
