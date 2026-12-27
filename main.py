@@ -16,6 +16,7 @@ import shutil
 import sys
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 from playwright.sync_api import sync_playwright, Error
 
 URL = "https://gorzdrav.spb.ru/service-free-schedule"
@@ -218,15 +219,38 @@ def guard(p):
         raise SystemExit("Ограничение доступа или CAPTCHA. Проверка остановлена.")
 
 
+def public_request_label(url):
+    # Never log query strings, fragments, bodies, headers or arbitrary paths.
+    path = urlsplit(url).path
+    if path == "/service-free-schedule":
+        return path
+    if re.fullmatch(r"/_api/api/v2/(?:shared/(?:districts|lpus|district/[0-9]+/lpus)|schedule/lpu/[0-9]+/(?:specialties|speciality/[0-9]+/doctors))", path):
+        return path
+    return "(путь скрыт)"
+
+
 def start(p, url=URL):
     if not hasattr(p, "failures"):
         p.failures = []
         def response(r):
             if (r.url.startswith("https://gorzdrav.spb.ru/") and
-                r.request.resource_type in ("document", "xhr", "fetch") and
-                r.status in (401, 403, 429, 500, 502, 503, 504)):
-                p.failures.append(r.status)
+                r.request.resource_type in ("document", "xhr", "fetch")):
+                if getattr(p, "monitor_diagnostics", False):
+                    LOG.info("HTTP %d | %s %s | %s", r.status,
+                             r.request.method, public_request_label(r.url),
+                             r.request.resource_type)
+                if r.status in (401, 403, 429) or r.status >= 500:
+                    p.failures.append(r.status)
+        def request_failed(r):
+            if (getattr(p, "monitor_diagnostics", False) and
+                r.url.startswith("https://gorzdrav.spb.ru/") and
+                r.resource_type in ("document", "xhr", "fetch")):
+                failure = re.search(r"\bERR_[A-Z_]+\b", r.failure or "")
+                LOG.warning("HTTP без ответа | %s %s | %s", r.method,
+                            public_request_label(r.url),
+                            failure.group(0) if failure else "сетевая ошибка")
         p.on("response", response)
+        p.on("requestfailed", request_failed)
     p.failures.clear()
     LOG.info("Загрузка страницы портала")
     try:
@@ -379,6 +403,10 @@ def open_doctor(p, doctor):
     card = doctor_card(p, doctor)
     count_text = card.locator(".service-doctor-top__list_numbers").inner_text()
     expected = re.search(r"Доступных номерков:\s*(\d+)", count_text)
+    counter = int(expected.group(1)) if expected else None
+    if getattr(p, "monitor_diagnostics", False):
+        LOG.info("Карточка совпала: ID %s; счётчик сайта: %s",
+                 doctor["doctor_id"], counter if counter is not None else "не указан")
     card.locator(".service-doctor-top").get_by_text("Выбрать", exact=True).click()
     empty = card.locator(NO_SLOTS + ":visible")
     calendar = card.locator(CALENDAR + ":visible")
@@ -386,15 +414,24 @@ def open_doctor(p, doctor):
     if empty.count():
         if "Не найдено свободных талонов" not in empty.inner_text():
             raise RuntimeError("Не распознано отсутствие талонов")
+        if counter is not None and counter > 0:
+            LOG.warning("Расхождение: счётчик сайта %d, но расписание сообщает об отсутствии талонов", counter)
+            raise RuntimeError("Счётчик и расписание противоречат друг другу")
+        if getattr(p, "monitor_diagnostics", False):
+            LOG.info("Ответ сайта: «Не найдено свободных талонов»; подтверждено 0 до фильтрации")
         return card, 0
-    return card, int(expected.group(1)) if expected else None
+    if counter == 0:
+        LOG.warning("Расхождение: счётчик сайта 0, но календарь доступен")
+        raise RuntimeError("Счётчик и расписание противоречат друг другу")
+    return card, counter
 
 
 def schedule(p, doctor):
+    p.monitor_diagnostics = True
     LOG.info("Проверка расписания: %s", doctor["path"][-1])
     card, expected = open_doctor(p, doctor)
     if expected == 0:
-        LOG.info("Врач %s: свободных талонов нет", doctor["path"][-1])
+        LOG.info("Врач %s: свободных талонов нет; всего 0, подходит 0", doctor["path"][-1])
         return {}
     result = {}
     visited = set()
@@ -403,7 +440,9 @@ def schedule(p, doctor):
         values = sorted({r.get_attribute("data-date") for r in dates.all()}, key=int)
         for value in values:
             if value not in visited:
-                result.update(read_day(p, card, value))
+                daily = read_day(p, card, value)
+                LOG.info("Дата %s: талонов до фильтрации %d", calendar_day(value).strftime("%d.%m.%Y"), len(daily))
+                result.update(daily)
                 visited.add(value)
         if expected is not None and len(result) >= expected:
             break
@@ -423,11 +462,15 @@ def schedule(p, doctor):
         if month.inner_text() == before:
             break
     if expected is None or len(result) != expected:
+        LOG.warning("Неполное расписание: прочитано %d, счётчик сайта %s", len(result), expected)
         raise RuntimeError(f"Расписание изменилось: прочитано {len(result)} из {expected}; повторите позже")
     now = dt.datetime.now(MSK)
     filtered = {stamp: value for stamp, value in result.items() if stamp > now
                 and preference(stamp, doctor) is not None}
-    LOG.info("Врач %s: всего %d, подходит %d", doctor["path"][-1], len(result), len(filtered))
+    LOG.info("Врач %s: всего %d, подходит %d; исключено истекших %d, по дате/времени %d",
+             doctor["path"][-1], len(result), len(filtered),
+             sum(stamp <= now for stamp in result),
+             sum(stamp > now and preference(stamp, doctor) is None for stamp in result))
     return filtered
 
 

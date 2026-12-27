@@ -42,4 +42,42 @@ with sync_playwright() as pw:
         print("no tickets OK",flush=True)
         p.close()
         assert stamp_from_slot("2026-12-30T08:30:00").utcoffset()==dt.timedelta(hours=3)
+        assert public_request_label(URL + "?patient=PRIVATE#PRIVATE") == "/service-free-schedule"
+        assert public_request_label("https://gorzdrav.spb.ru/_api/api/v2/schedule/lpu/18/speciality/49278/doctors?token=PRIVATE") == "/_api/api/v2/schedule/lpu/18/speciality/49278/doctors"
+        assert public_request_label("https://gorzdrav.spb.ru/_api/api/v2/schedule/patient/PRIVATE/slots") == "(путь скрыт)"
+        # A visible no-slots message cannot override a positive counter.
+        c.unroute("https://gorzdrav.spb.ru/**")
+        inconsistent = fixture.replace('data-doctor-name="Врач 2"><div class="service-doctor-top"><div class="service-doctor-top__list_numbers"></div>',
+                                       'data-doctor-name="Врач 2"><div class="service-doctor-top"><div class="service-doctor-top__list_numbers">Доступных номерков: 2</div>')
+        c.route("https://gorzdrav.spb.ru/**",lambda r:r.fulfill(status=200,content_type="text/html;charset=utf-8",body=inconsistent))
+        p=page(c)
+        try:
+            schedule(p,d2)
+        except RuntimeError as exc:
+            assert "противоречат" in str(exc), exc
+        else:
+            raise AssertionError("positive counter incorrectly treated as zero")
+        p.close()
+        # Check actual diagnostics from a full schedule scan, not just helper functions.
+        c.unroute("https://gorzdrav.spb.ru/**")
+        c.route("https://gorzdrav.spb.ru/**",lambda r:r.fulfill(status=200,content_type="text/html;charset=utf-8",body=fixture))
+        import io
+        stream=io.StringIO()
+        handler=logging.StreamHandler(stream)
+        old_level=LOG.level
+        LOG.addHandler(handler)
+        LOG.setLevel(logging.INFO)
+        try:
+            p=page(c)
+            assert len(schedule(p,d))==1
+            p.close()
+            p=page(c)
+            assert not schedule(p,d2)
+            p.close()
+        finally:
+            LOG.removeHandler(handler)
+            LOG.setLevel(old_level)
+        log=stream.getvalue()
+        assert "HTTP 200" in log and "всего 3, подходит 1" in log and "подтверждено 0 до фильтрации" in log, log
+        print("PASS: safe HTTP diagnostics, counters, filtering and inconsistent schedule")
         print("all fixture tests passed",flush=True)
